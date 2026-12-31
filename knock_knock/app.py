@@ -18,6 +18,8 @@
 2. 联系人列表每项两行：名字 + 状态。**状态决定能不能邀**：
    - `在线` → 今天还没邀过，可以点；
    - `联络中` → 今天已经邀过，跳过。
+   **信赖点不动的代理人会记进持久化名单**（`config.py` 的 `trust_full_agents`），
+   下次挑人时直接跳过：弹过信赖弹窗的人点了也只是弹窗换人，白费一次尝试。
    顺序按用户要求：**从列表最上面开始**，能约就约，约不了往下点下一个。
 3. 点右侧卡片的「邀约」按钮，按结果分三路：
    - 弹「信赖等阶已满」→ 点「取消」，换下一个（默认焦点在「确认」，绝不能点确认）；
@@ -141,6 +143,10 @@ class KnockKnockApp(ZApplication):
         self.no_available_found = False
         self._need_scroll_top = True
         self._use_keyboard_mouse()
+        known = self.config.trust_full_agents
+        if known:
+            log.info(f'已记录 {len(known)} 个信赖点不动的代理人：'
+                     f'{[item["name"] for item in known]}')
 
     def after_operation_done(self, result: OperationResult) -> None:
         self._restore_input_mode()
@@ -756,8 +762,17 @@ class KnockKnockApp(ZApplication):
 
             target = None
             target_index = -1
+            # 记住名单只在「不继续骚扰信赖已满的人」时启用：用户明确开了
+            # continue_after_trust_full 时就是要继续约他们，不能跳过
+            skip_known = (self.config.remember_trust_full
+                          and not self.config.continue_after_trust_full)
             for index, row in enumerate(rows):
                 if row.available and row.name not in self.scanned_names:
+                    if skip_known and self.config.is_known_trust_agent(row.name):
+                        # 以前弹过信赖弹窗的人，点了也是弹窗换人，纯浪费尝试次数
+                        self.scanned_names.add(row.name)
+                        log.info(f'跳过已记录的信赖点不动代理人 {row.name}')
+                        continue
                     target, target_index = row, index
                     break
 
@@ -950,10 +965,23 @@ class KnockKnockApp(ZApplication):
         )
         self._click(point if point is not None else fallback, wait=wait)
 
+    def _remember_trust_agent(self, kind: str) -> None:
+        """把当前代理人记进持久化名单，下次挑人时直接跳过。
+
+        kind：'full' = 信赖等阶已满（永久点不动）；'ascend' = 当前等阶满值
+        （做完升阶事件后可能恢复，届时需手动清掉这条记录）。
+        关闭 remember_trust_full 时不记。
+        """
+        name = self.current_agent.strip()
+        if name == '' or not self.config.remember_trust_full:
+            return
+        if self.config.remember_trust_agent(name, kind):
+            log.info(f'已记录 {name} 为信赖点不动（{kind}），后续运行将跳过')
+
     def _handle_trust_dialog(self) -> bool:
         """处理信赖类弹窗，返回是否继续这次邀约。
 
-        两种情况分开处理：
+        两种情况分开处理，处理前先把当前代理人记进持久化名单（下次挑人直接跳过）：
 
         **升阶弹窗**：只能点「取消」，换下一个代理人。点「前往」会跳去升阶事件，
         离开邀约流程 —— 这不是我们想要的。
@@ -966,11 +994,14 @@ class KnockKnockApp(ZApplication):
         screen = self.screenshot()
 
         if self._is_trust_ascend_dialog(screen):
+            self._remember_trust_agent('ascend')
             self._click_dialog_button(
                 sc.KEYWORD_CANCEL, sc.TRUST_CANCEL_POINT, sc.CANCEL_WAIT,
             )
             log.info(f'{self.current_agent} 信赖卡在等阶满值（升阶弹窗），已取消')
             return False
+
+        self._remember_trust_agent('full')
 
         if self.config.continue_after_trust_full:
             self._click_dialog_button(
