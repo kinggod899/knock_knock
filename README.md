@@ -44,6 +44,8 @@
 
 名单存在 `config/<实例>/<分组>/knock_knock.yml` 的 `trust_full_agents` 下（`kind: full` 是信赖等阶已满，`kind: ascend` 是卡在当前等阶满值、做完升阶事件后会恢复），也可直接改 yml。
 
+![设置页](docs/images/setting_page.png)
+
 配置存在 `config/<实例>/<分组>/knock_knock.yml`。
 
 ## 通知
