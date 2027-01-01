@@ -9,6 +9,20 @@ from one_dragon.base.operation.application.application_config import Application
 from . import const
 
 
+def normalize_agent_name(name: str) -> str:
+    """代理人名字归一化，用于名单比对。
+
+    OCR 读出来的名字可能带空格/间隔号差异（如「维琳娜·艾嘉德」），去掉空白和
+    标点再比，避免同一个人因为一次读歪就被当成新名字重复点击。
+    """
+    if not name:
+        return ''
+    return ''.join(
+        ch for ch in name.strip()
+        if not ch.isspace() and ch not in '·•.・-—_'
+    )
+
+
 class KnockKnockConfig(ApplicationConfig):
 
     def __init__(self, instance_idx: int, group_id: str) -> None:
@@ -70,3 +84,116 @@ class KnockKnockConfig(ApplicationConfig):
     @continue_after_trust_full.setter
     def continue_after_trust_full(self, new_value: bool) -> None:
         self.update('continue_after_trust_full', bool(new_value))
+
+    @property
+    def remember_trust_full(self) -> bool:
+        """记住「信赖点不动」的代理人，后续运行直接跳过。
+
+        关着：每次照旧逐个点，点到弹窗再取消 —— 和之前的版本一致。
+        开着（默认）：弹过一次信赖弹窗的人记进名单，下次挑人时跳过，
+        不消耗尝试次数、也不用等弹窗那几秒。
+        """
+        return bool(self.get('remember_trust_full', True))
+
+    @remember_trust_full.setter
+    def remember_trust_full(self, new_value: bool) -> None:
+        self.update('remember_trust_full', bool(new_value))
+
+    @property
+    def trust_full_agents(self) -> list[dict[str, str]]:
+        """已记录的信赖已满代理人名单。
+
+        每项形如 ``{'name': '朱鸢', 'kind': 'full'}``：
+        - ``full``：信赖等阶已满（最高阶，永久点不动）；
+        - ``ascend``：信赖卡在当前等阶满值（升阶事件后可能恢复，可手动清掉）。
+        存储是普通 list，兼容旧格式（纯字符串项按 full 处理）。
+        """
+        value = self.get('trust_full_agents', [])
+        if not isinstance(value, list):
+            return []
+        entries: list[dict[str, str]] = []
+        for item in value:
+            if isinstance(item, dict):
+                name = str(item.get('name', '')).strip()
+                if name:
+                    entries.append({
+                        'name': name,
+                        'kind': str(item.get('kind', 'full')),
+                    })
+            elif isinstance(item, str) and item.strip():
+                entries.append({'name': item.strip(), 'kind': 'full'})
+        return entries
+
+    @trust_full_agents.setter
+    def trust_full_agents(self, new_value: list[dict[str, str]]) -> None:
+        self.update('trust_full_agents', list(new_value))
+
+    def is_known_trust_agent(self, name: str) -> bool:
+        """这个代理人是否已在信赖点不动的名单里。"""
+        key = normalize_agent_name(name)
+        if key == '':
+            return False
+        return any(
+            normalize_agent_name(item['name']) == key
+            for item in self.trust_full_agents
+        )
+
+    def remember_trust_agent(self, name: str, kind: str = 'full') -> bool:
+        """把代理人记进名单，新记进去返回 True，已在名单里返回 False。"""
+        name = (name or '').strip()
+        if normalize_agent_name(name) == '' or self.is_known_trust_agent(name):
+            return False
+        entries = self.trust_full_agents
+        entries.append({'name': name, 'kind': kind})
+        self.trust_full_agents = entries
+        return True
+
+    def forget_trust_agent(self, name: str) -> bool:
+        """把某个代理人移出名单，移掉了返回 True。"""
+        key = normalize_agent_name(name)
+        entries = self.trust_full_agents
+        kept = [item for item in entries
+                if normalize_agent_name(item['name']) != key]
+        if len(kept) == len(entries):
+            return False
+        self.trust_full_agents = kept
+        return True
+
+    def clear_trust_agents(self) -> None:
+        """清空整份名单。"""
+        self.trust_full_agents = []
+
+    def set_trust_agent_kind(self, name: str, kind: str) -> bool:
+        """修改某个代理人的类型（full / ascend），改了返回 True。"""
+        key = normalize_agent_name(name)
+        entries = self.trust_full_agents
+        changed = False
+        for item in entries:
+            if normalize_agent_name(item['name']) == key:
+                item['kind'] = kind
+                changed = True
+        if changed:
+            self.trust_full_agents = entries
+        return changed
+
+    def rename_trust_agent(self, old_name: str, new_name: str) -> bool:
+        """给名单里的代理人改名，保留顺序和类型。
+
+        新名字和名单里其他人重名（归一化后相同）、或新旧名字为空时返回 False。
+        """
+        old_key = normalize_agent_name(old_name)
+        new_display = (new_name or '').strip()
+        new_key = normalize_agent_name(new_display)
+        if old_key == '' or new_key == '':
+            return False
+        entries = self.trust_full_agents
+        idx = next((i for i, item in enumerate(entries)
+                    if normalize_agent_name(item['name']) == old_key), -1)
+        if idx < 0:
+            return False
+        if any(i != idx and normalize_agent_name(item['name']) == new_key
+               for i, item in enumerate(entries)):
+            return False
+        entries[idx]['name'] = new_display
+        self.trust_full_agents = entries
+        return True
