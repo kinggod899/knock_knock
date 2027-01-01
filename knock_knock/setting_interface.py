@@ -154,7 +154,7 @@ class KnockKnockSettingInterface(VerticalScrollInterface, GroupIdMixin):
             icon='', title='记住信赖已满的代理人',
             content='开着：弹过一次信赖弹窗的人记进名单，之后挑人时直接跳过，'
                     '不消耗尝试次数；名单在下方查看和编辑。'
-                    '（开启「达到信赖后继续骚扰代理人」时本项不生效）',
+                    '（开启「达到信赖后继续骚扰代理人」时，信赖满级仍会继续邀约，卡升阶仍会跳过）',
         )
         self.content_widget.add_widget(self.remember_opt)
 

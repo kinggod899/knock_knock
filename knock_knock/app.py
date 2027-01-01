@@ -53,6 +53,7 @@ from one_dragon.utils import cv2_utils, str_utils
 from one_dragon.utils.i18_utils import gt
 from one_dragon.utils.log_utils import log
 from zzz_od.application.zzz_application import ZApplication
+from zzz_od.operation.back_to_normal_world import BackToNormalWorld
 from zzz_od.operation.transport import Transport
 
 from . import const
@@ -113,6 +114,7 @@ class KnockKnockApp(ZApplication):
             ctx=ctx,
             app_id=const.APP_ID,
             op_name=const.APP_NAME,
+            timeout_seconds=sc.APP_TIMEOUT_SECONDS,
         )
         self.config: KnockKnockConfig = self.ctx.run_context.get_config(
             app_id=const.APP_ID,
@@ -131,6 +133,12 @@ class KnockKnockApp(ZApplication):
         self._need_scroll_top: bool = True
         # 进入前控制器的后台模式状态，退出时还原
         self._prev_background_mode: bool | None = None
+        # 对话无进展 / 意外离场卡死检测计数
+        self._dialog_last_sig: tuple[tuple[str, ...], bool] | None = None
+        self._dialog_same_count: int = 0
+        self._not_in_kk_count: int = 0
+        # 失败分支经由清理与退回大世界节点时保留原始失败原因
+        self._fail_reason: str | None = None
 
     def handle_init(self) -> None:
         log.info('薇薇安要和法厄同把日子过好')
@@ -142,6 +150,10 @@ class KnockKnockApp(ZApplication):
         self.remain_before = -1
         self.no_available_found = False
         self._need_scroll_top = True
+        self._dialog_last_sig = None
+        self._dialog_same_count = 0
+        self._not_in_kk_count = 0
+        self._fail_reason = None
         self._use_keyboard_mouse()
         known = self.config.trust_full_agents
         if known:
@@ -372,17 +384,29 @@ class KnockKnockApp(ZApplication):
         found.sort(key=lambda pair: pair[0])
         return found[0][1]
 
-    def _find_click_to_advance(self, screen: ndarray) -> Point:
+    def _find_click_to_advance(self, screen: ndarray,
+                               results: list | None = None) -> Point:
         """没有选项组时（对方正在说话）找一个能推进对话的点。
 
         点最下面那条消息是安全的：游戏里点对话气泡就是「继续」。读不到任何
         消息才退回固定兜底点。
         """
-        results = self._ocr_results(screen, sc.CHAT_AREA)
+        if results is None:
+            results = self._ocr_results(screen, sc.CHAT_AREA)
         if len(results) > 0:
             bottom = max(results, key=lambda item: item.y)
             return bottom.center
         return sc.DIALOG_CLICK_POINT
+
+    def _chat_progress_sig(
+        self, screen: ndarray, option: Point | None,
+        results: list | None = None,
+    ) -> tuple[tuple[str, ...], bool]:
+        """提取对话区轻量签名，用于判断连续推进是否完全无进展。"""
+        if results is None:
+            results = self._ocr_results(screen, sc.CHAT_AREA)
+        texts = tuple(item.data.strip() for item in results if item.data.strip())
+        return (texts, option is not None)
 
     # ─── 过期邀约（红色感叹号）────────────────────────────────
 
@@ -452,17 +476,35 @@ class KnockKnockApp(ZApplication):
         )
         time.sleep(0.8)
 
+        last_sig: tuple[tuple[str, ...], bool] | None = None
+        same_count = 0
         for _ in range(sc.EXPIRED_MAX_STEPS):
+            if self.ctx.run_context.is_context_stop:
+                return False
             screen = self.screenshot()
+            if screen is None or not self._in_knock_knock(screen):
+                return False
             marks = self._list_exclamations(screen)
             if not any(abs(item.y - mark.y) < 40 for item in marks):
                 return True
 
             option = self._find_dialog_option(screen)
+            results = self._ocr_results(screen, sc.CHAT_AREA)
+            sig = self._chat_progress_sig(screen, option, results=results)
+            if sig == last_sig:
+                same_count += 1
+                if same_count >= sc.EXPIRED_STALL_LIMIT:
+                    log.warning(f'过期邀约（行 y={mark.y}）连续 {same_count + 1} 步无变化，跳过该行')
+                    return False
+            else:
+                last_sig = sig
+                same_count = 0
+
             if option is not None:
                 self._click(option, wait=sc.DIALOG_WAIT)
             else:
-                self._click(sc.DIALOG_CLICK_POINT, wait=sc.DIALOG_WAIT)
+                self._click(self._find_click_to_advance(screen, results=results),
+                            wait=sc.DIALOG_WAIT)
             time.sleep(0.5)
 
         return not any(
@@ -505,6 +547,8 @@ class KnockKnockApp(ZApplication):
         failed_ys: list[int] = []
 
         for _ in range(sc.EXPIRED_MAX_SESSIONS):
+            if self.ctx.run_context.is_context_stop:
+                break
             # 等画面稳定再判断，否则可能抓到重绘中的空列表
             marks = self._wait_list_settled()
             pending = [
@@ -638,7 +682,7 @@ class KnockKnockApp(ZApplication):
 
     @node_from(from_name='传送到录像店')
     @operation_node(name='唤出 knock knock', screenshot_before_round=False,
-                    node_max_retry_times=8)
+                    node_max_retry_times=5)
     def invoke_knock_knock(self) -> OperationRoundResult:
         """按 Q 唤出界面，并确保停在**中间（会话）tab**。
 
@@ -678,6 +722,8 @@ class KnockKnockApp(ZApplication):
         """
         # 先记录进入时看到的原始信号，出问题时能对着日志查是哪一步没识别到
         entry_screen = self.screenshot()
+        if entry_screen is None or not self._in_knock_knock(entry_screen):
+            return self.round_fail('未在 knock knock 界面，无法清理过期邀约')
         entry_marks = self._list_exclamations(entry_screen)
         entry_badge = self._has_tab_badge(entry_screen)
         log.info(f'进入清理：列表感叹号 {len(entry_marks)} 个'
@@ -755,23 +801,25 @@ class KnockKnockApp(ZApplication):
         # 翻页次数用固定上限，不用尝试次数：这里只是在找"谁看起来能约"，
         # 真正的尝试次数在 click_invite 里计。
         for _ in range(sc.LIST_SCAN_MAX_PAGES):
+            if self.ctx.run_context.is_context_stop:
+                return self.round_fail('人工结束')
             screen = self.screenshot()
+            if screen is None or not self._in_knock_knock(screen):
+                return self.round_fail('挑人时已离开 knock knock 界面')
             rows = self._read_agent_rows(screen)
             if len(rows) == 0:
                 return self.round_retry('读不到联系人列表', wait=1)
 
             target = None
             target_index = -1
-            # 记住名单只在「不继续骚扰信赖已满的人」时启用：用户明确开了
-            # continue_after_trust_full 时就是要继续约他们，不能跳过
-            skip_known = (self.config.remember_trust_full
-                          and not self.config.continue_after_trust_full)
             for index, row in enumerate(rows):
                 if row.available and row.name not in self.scanned_names:
-                    if skip_known and self.config.is_known_trust_agent(row.name):
-                        # 以前弹过信赖弹窗的人，点了也是弹窗换人，纯浪费尝试次数
+                    if self.config.should_skip_trust_agent(row.name):
+                        # 卡升阶（ascend）无论是否继续骚扰都只能点取消，始终跳过；
+                        # 信赖满级（full）只在未开启 continue_after_trust_full 时跳过
+                        kind = self.config.get_trust_agent_kind(row.name)
                         self.scanned_names.add(row.name)
-                        log.info(f'跳过已记录的信赖点不动代理人 {row.name}')
+                        log.info(f'跳过已记录的信赖点不动代理人 {row.name}（{kind}）')
                         continue
                     target, target_index = row, index
                     break
@@ -797,6 +845,36 @@ class KnockKnockApp(ZApplication):
         self.no_available_found = True
         return self.round_success(status='没有可邀约')
 
+    def _close_knock_knock_panel(self, max_attempts: int = 5) -> bool:
+        """先消掉 knock knock 内部模态弹窗，再点右上角 X 关界面。
+
+        不能直接跳过这步交给 BackToNormalWorld：框架不认识 knock knock，且其通用
+        弹窗确认/取消轮流点策略可能误点到信赖确认或升阶前往。
+        """
+        for _ in range(max_attempts):
+            if self.ctx.run_context.is_context_stop:
+                return False
+            screen = self.screenshot()
+            if screen is None:
+                continue
+
+            # 弹窗优先点掉，否则关闭按钮按不到
+            if self._is_invite_exhausted_dialog(screen):
+                self._dismiss_invite_exhausted()
+                continue
+            if self._has_any_trust_dialog(screen):
+                self._click_dialog_button(
+                    sc.KEYWORD_CANCEL, sc.TRUST_CANCEL_POINT, sc.CANCEL_WAIT,
+                )
+                continue
+
+            if not self._in_knock_knock(screen):
+                return True
+            self._click(sc.CLOSE_POINT, wait=sc.CLOSE_WAIT)
+
+        final_screen = self.screenshot()
+        return final_screen is not None and not self._in_knock_knock(final_screen)
+
     @node_from(from_name='挑选代理人', status='没有可邀约')
     @node_from(from_name='挑选代理人', status='次数已用完')
     @node_from(from_name='挑选代理人', status='已扫描到上限')
@@ -810,31 +888,71 @@ class KnockKnockApp(ZApplication):
     @node_from(from_name='完成后换人', status='已扫描到上限')
     @operation_node(name='结束', screenshot_before_round=False)
     def finish(self) -> OperationRoundResult:
-        """收工：先把残留弹窗点掉，再点右上角 X 关界面。
+        """正常收工：先把残留弹窗点掉并关 knock knock，再交由退回大世界节点复验。"""
+        if self._close_knock_knock_panel(max_attempts=5):
+            return self.round_success(
+                f'完成 {self.invite_done} 次邀约，'
+                f'跳过 {self.trust_full_count} 个信赖已满',
+            )
+        return self.round_fail(
+            f'关闭 knock knock 界面失败（已完成 {self.invite_done} 次邀约）',
+        )
 
-        弹窗会挡住关闭按钮，所以每轮先看有没有弹窗。
-        """
-        for _ in range(5):
-            screen = self.screenshot()
+    @node_from(from_name='唤出 knock knock', success=False)
+    @node_from(from_name='清理过期邀约', success=False)
+    @node_from(from_name='确认在列表', success=False)
+    @node_from(from_name='挑选代理人', success=False)
+    @node_from(from_name='点击邀约', success=False)
+    @node_from(from_name='跳过换人', success=False)
+    @node_from(from_name='处理对话', success=False)
+    @node_from(from_name='完成邀约', success=False)
+    @node_from(from_name='确认完成', success=False)
+    @node_from(from_name='选择时段', success=False)
+    @node_from(from_name='加入日程', success=False)
+    @node_from(from_name='核对完成', success=False)
+    @node_from(from_name='完成后换人', success=False)
+    @operation_node(name='异常清理界面', screenshot_before_round=False)
+    def cleanup_on_fail(self) -> OperationRoundResult:
+        """任意业务节点失败时，先记下原始失败原因并尽量关闭 knock knock 残余界面。"""
+        if self._fail_reason is None and self.previous_node.is_fail:
+            detail = self.previous_node.status or '执行失败'
+            self._fail_reason = f'{self.previous_node.name}失败：{detail}'
+        log.warning(f'knock knock 异常中止（{self._fail_reason}），清理残余界面并退回大世界')
+        self._close_knock_knock_panel(max_attempts=4)
+        return self.round_success('已尝试清理残余界面')
 
-            # 弹窗优先点掉，否则关闭按钮按不到
-            if self._is_invite_exhausted_dialog(screen):
-                self._dismiss_invite_exhausted()
-                continue
-            if self._has_any_trust_dialog(screen):
-                self._click_dialog_button(
-                    sc.KEYWORD_CANCEL, sc.TRUST_CANCEL_POINT, sc.CANCEL_WAIT,
+    @node_from(from_name='结束')
+    @node_from(from_name='结束', success=False)
+    @node_from(from_name='异常清理界面')
+    @node_from(from_name='传送到录像店', success=False)
+    @operation_node(name='退回大世界', screenshot_before_round=False)
+    def back_to_world(self) -> OperationRoundResult:
+        """最终交接节点：调用框架 BackToNormalWorld 回到大世界，并保留原始成功/失败结论。"""
+        if self._fail_reason is None and self.previous_node.is_fail:
+            detail = self.previous_node.status or '执行失败'
+            self._fail_reason = f'{self.previous_node.name}失败：{detail}'
+
+        normal_summary = self.previous_node.status if self._fail_reason is None else None
+        op = BackToNormalWorld(
+            self.ctx,
+            ensure_normal_world=True,
+            timeout_seconds=sc.BACK_TO_WORLD_TIMEOUT_SECONDS,
+        )
+        back_result = op.execute()
+
+        if self._fail_reason is not None:
+            if not back_result.success:
+                return self.round_fail(
+                    f'{self._fail_reason}；退回大世界也失败：{back_result.status}',
                 )
-                continue
+            return self.round_fail(self._fail_reason)
 
-            if not self._in_knock_knock(screen):
-                return self.round_success(
-                    f'完成 {self.invite_done} 次邀约，'
-                    f'跳过 {self.trust_full_count} 个信赖已满',
-                )
-            self._click(sc.CLOSE_POINT, wait=sc.CLOSE_WAIT)
+        if not back_result.success:
+            return self.round_fail(f'收尾退回大世界失败：{back_result.status}')
 
-        return self.round_success(f'完成 {self.invite_done} 次邀约（界面未完全关闭）')
+        return self.round_success(
+            normal_summary or f'完成 {self.invite_done} 次邀约，跳过 {self.trust_full_count} 个信赖已满',
+        )
 
     @node_from(from_name='挑选代理人', status='已选中')
     @operation_node(name='点击邀约', screenshot_before_round=False,
@@ -976,7 +1094,10 @@ class KnockKnockApp(ZApplication):
         if name == '' or not self.config.remember_trust_full:
             return
         if self.config.remember_trust_agent(name, kind):
-            log.info(f'已记录 {name} 为信赖点不动（{kind}），后续运行将跳过')
+            if kind != 'ascend' and self.config.continue_after_trust_full:
+                log.info(f'已记录 {name} 为信赖满级（{kind}）；已开启继续骚扰，后续仍会尝试邀约')
+            else:
+                log.info(f'已记录 {name} 为信赖点不动（{kind}），后续运行将跳过')
 
     def _handle_trust_dialog(self) -> bool:
         """处理信赖类弹窗，返回是否继续这次邀约。
@@ -1034,7 +1155,8 @@ class KnockKnockApp(ZApplication):
                      f'{self.config.max_invite_attempts}，收工')
             return self.round_success(status='已扫描到上限')
 
-        self._back_to_contact_list()
+        if not self._back_to_contact_list():
+            return self.round_fail('跳过换人后未能回到联系人列表')
         self._need_scroll_top = True
         return self.round_success(status='继续下一个')
 
@@ -1048,7 +1170,14 @@ class KnockKnockApp(ZApplication):
         第一条白色选项；没有选项组（对方正在说话）时点最下面那条消息推进。
         每轮先判结束界面，避免把结束界面误当成普通对话继续点。
         """
+        if self.node_retry_times == 0:
+            self._dialog_last_sig = None
+            self._dialog_same_count = 0
+            self._not_in_kk_count = 0
+
         screen = self.screenshot()
+        if screen is None:
+            return self.round_retry('截图为空', wait=1)
 
         # 次数用完可能在任何时刻弹出来，先判它
         if self._is_invite_exhausted_dialog(screen):
@@ -1070,17 +1199,42 @@ class KnockKnockApp(ZApplication):
 
         if self._has_any_trust_dialog(screen):
             self.trust_full_count += 1
+            self._dialog_last_sig = None
+            self._dialog_same_count = 0
+            self._not_in_kk_count = 0
             if self._handle_trust_dialog():
                 # 继续邀约：确认后应回到对话，继续推进
                 return self.round_retry('信赖弹窗已确认，继续对话', wait=1)
             return self.round_success(status='信赖已满-跳过')
 
+        if not self._in_knock_knock(screen):
+            self._not_in_kk_count += 1
+            if self._not_in_kk_count > sc.NOT_IN_KK_FAIL_LIMIT:
+                return self.round_fail('对话过程中已离开 knock knock 界面')
+            return self.round_retry('等待 knock knock 对话界面稳定', wait=1)
+        self._not_in_kk_count = 0
+
         option = self._find_dialog_option(screen)
+        results = self._ocr_results(screen, sc.CHAT_AREA)
+        sig = self._chat_progress_sig(screen, option, results=results)
+        if sig == self._dialog_last_sig:
+            self._dialog_same_count += 1
+            if self._dialog_same_count >= sc.DIALOG_STALL_LIMIT:
+                log.error(
+                    f'{self.current_agent} 对话界面连续 '
+                    f'{self._dialog_same_count + 1} 轮无变化，判定卡死',
+                )
+                return self.round_fail('对话卡死无进展')
+        else:
+            self._dialog_last_sig = sig
+            self._dialog_same_count = 0
+
         if option is not None:
             log.info(f'点对话选项 {option}')
             self._click(option, wait=sc.DIALOG_WAIT)
         else:
-            self._click(self._find_click_to_advance(screen), wait=sc.DIALOG_WAIT)
+            self._click(self._find_click_to_advance(screen, results=results),
+                        wait=sc.DIALOG_WAIT)
         return self.round_retry('推进对话', wait=0.3)
 
     @node_from(from_name='处理对话', status='可直接完成')
@@ -1089,8 +1243,9 @@ class KnockKnockApp(ZApplication):
         point = self._find_text_center(
             self.screenshot(), sc.KEYWORD_INVITE_START, sc.CHAT_AREA, percent=0.8,
         )
-        self._click(point if point is not None else sc.DIALOG_CLICK_POINT,
-                    wait=sc.SCHEDULE_WAIT)
+        if point is None:
+            return self.round_retry('找不到开始邀约同行按钮', wait=1)
+        self._click(point, wait=sc.SCHEDULE_WAIT)
         return self.round_success(status='完成')
 
     @node_from(from_name='处理对话', status='已完成')
@@ -1111,7 +1266,11 @@ class KnockKnockApp(ZApplication):
         （等距 168px，实测校验过），全点反而是最少出错的做法 —— 反正最后一下
         决定结果，前几下点错也没影响。
         """
+        if not self._in_knock_knock(self.screenshot()):
+            return self.round_fail('选择时段时已离开 knock knock 界面')
         for index, point in enumerate(sc.PERIOD_POINTS, start=1):
+            if self.ctx.run_context.is_context_stop:
+                return self.round_fail('人工结束')
             self._click(point, wait=sc.PERIOD_WAIT)
             log.info(f'点了第 {index} 个时段 {point}')
 
@@ -1148,7 +1307,8 @@ class KnockKnockApp(ZApplication):
         决定加不加，会把真实完成的邀约漏掉、当天做不满次数。这里读它只为了写日志
         和刷新 `remain_before`，读不到就只写读数。
         """
-        self._back_to_contact_list()
+        if not self._back_to_contact_list():
+            return self.round_fail('完成后未能回到联系人列表（可能已离开 knock knock）')
         self._need_scroll_top = True
 
         now = self._read_remain(self.screenshot())

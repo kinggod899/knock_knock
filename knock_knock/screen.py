@@ -273,7 +273,7 @@ TRUST_CONFIRM_POINT: Point = Point(1129, 647)
 # 弹窗判据区（整条横幅）
 TRUST_DIALOG_AREA: Rect = Rect(300, 480, 1500, 720)
 
-# ─── 等待时间（秒）────────────────────────────────────────────
+# ─── 等待时间与保底阈值（秒 / 轮次）────────────────────────────
 INVOKE_WAIT: float = 2.5
 NAV_WAIT: float = 0.7
 INVITE_WAIT: float = 2.4
@@ -283,3 +283,13 @@ SCHEDULE_WAIT: float = 2.2
 CANCEL_WAIT: float = 1.8
 CLOSE_WAIT: float = 2.0
 SCROLL_WAIT: float = 1.2
+
+# 整个应用和保底退回的硬超时，防止未知界面或死循环拖死一条龙
+APP_TIMEOUT_SECONDS: float = 300.0
+BACK_TO_WORLD_TIMEOUT_SECONDS: float = 45.0
+# 对话画面连续多少次推进后依然完全无变化就判定卡死（实际观察次数 = 阈值 + 1）
+DIALOG_STALL_LIMIT: int = 5
+# 清理单个过期邀约时，画面连续无变化达到上限就提前放弃该行
+EXPIRED_STALL_LIMIT: int = 3
+# 对话期间连续多少轮不在 knock knock 界面就判定已意外退出
+NOT_IN_KK_FAIL_LIMIT: int = 2

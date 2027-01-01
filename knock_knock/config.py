@@ -92,6 +92,8 @@ class KnockKnockConfig(ApplicationConfig):
         关着：每次照旧逐个点，点到弹窗再取消 —— 和之前的版本一致。
         开着（默认）：弹过一次信赖弹窗的人记进名单，下次挑人时跳过，
         不消耗尝试次数、也不用等弹窗那几秒。
+        开启「达到信赖后继续骚扰代理人」时，仅对 full（信赖满级）仍继续邀约，
+        ascend（卡升阶）因无法通过确认继续，仍会跳过。
         """
         return bool(self.get('remember_trust_full', True))
 
@@ -128,15 +130,36 @@ class KnockKnockConfig(ApplicationConfig):
     def trust_full_agents(self, new_value: list[dict[str, str]]) -> None:
         self.update('trust_full_agents', list(new_value))
 
-    def is_known_trust_agent(self, name: str) -> bool:
-        """这个代理人是否已在信赖点不动的名单里。"""
+    def get_trust_agent_kind(self, name: str) -> str | None:
+        """返回代理人在名单中的类型（'full' / 'ascend'），不在名单返回 None。"""
         key = normalize_agent_name(name)
         if key == '':
+            return None
+        for item in self.trust_full_agents:
+            if normalize_agent_name(item['name']) == key:
+                return item['kind']
+        return None
+
+    def is_known_trust_agent(self, name: str) -> bool:
+        """这个代理人是否已在信赖点不动的名单里。"""
+        return self.get_trust_agent_kind(name) is not None
+
+    def should_skip_trust_agent(self, name: str) -> bool:
+        """挑人时是否应跳过该代理人。
+
+        - 未开启 remember_trust_full：不跳过；
+        - kind == 'ascend'（卡升阶事件）：无论是否开启「继续骚扰」，弹窗都只能点取消，
+          始终跳过；
+        - 其他（'full' 信赖满级）：仅在未开启「继续骚扰」时跳过。
+        """
+        if not self.remember_trust_full:
             return False
-        return any(
-            normalize_agent_name(item['name']) == key
-            for item in self.trust_full_agents
-        )
+        kind = self.get_trust_agent_kind(name)
+        if kind is None:
+            return False
+        if kind == 'ascend':
+            return True
+        return not self.continue_after_trust_full
 
     def remember_trust_agent(self, name: str, kind: str = 'full') -> bool:
         """把代理人记进名单，新记进去返回 True，已在名单里返回 False。"""
